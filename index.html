@@ -1,0 +1,15 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><title>Jinn Blackboard packages</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>body{font:16px/1.5 system-ui,sans-serif;max-width:46rem;margin:3rem auto;padding:0 1rem;background:#111;color:#eee}a{color:#e8c25a}pre{background:#222;padding:1rem;overflow-x:auto}</style></head>
+<body><h1>Jinn Blackboard packages</h1>
+<p>An infinite chalkboard for touch screens. Source and docs: <a href="https://github.com/th3n00bc0d3r/jinn-blackboard">github.com/th3n00bc0d3r/jinn-blackboard</a></p>
+<h2>Debian / Ubuntu (apt)</h2>
+<pre>sudo wget -qO /usr/share/keyrings/jinn-blackboard.gpg https://th3n00bc0d3r.github.io/jinn-blackboard/apt/jinn-blackboard.gpg
+echo "deb [signed-by=/usr/share/keyrings/jinn-blackboard.gpg] https://th3n00bc0d3r.github.io/jinn-blackboard/apt stable main" | sudo tee /etc/apt/sources.list.d/jinn-blackboard.list
+sudo apt update &amp;&amp; sudo apt install jinn-blackboard</pre>
+<p>Signing key fingerprint: <code>D6F6 7D2D 15E3 1731 D7BC  97FC 6BCB 5891 D7FA F4A0</code></p>
+<h2>Fedora / RHEL (dnf)</h2>
+<pre>sudo dnf copr enable th3n00bc0d3r/jinn-blackboard
+sudo dnf install jinn-blackboard</pre>
+</body></html>
