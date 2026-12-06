@@ -11,3 +11,7 @@ override_dh_auto_test:
 override_dh_auto_install:
 	$(MAKE) install DESTDIR=$(CURDIR)/debian/jinn-blackboard PREFIX=/usr
 	sed -i '1s|^#!/usr/bin/env python3$$|#!/usr/bin/python3|' debian/jinn-blackboard/usr/bin/jinn-blackboard
+
+override_dh_installchangelogs:
+	# CHANGELOG.md is project documentation (installed via debian/docs), not a Debian changelog
+	dh_installchangelogs -XCHANGELOG.md
