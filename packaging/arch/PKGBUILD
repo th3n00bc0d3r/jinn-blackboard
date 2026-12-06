@@ -6,7 +6,7 @@ pkgdesc="Infinite chalkboard for touch screens: draw with finger, pen or mouse, 
 arch=('any')
 url="https://github.com/th3n00bc0d3r/jinn-blackboard"
 license=('MIT')
-depends=('python' 'python-gobject' 'python-cairo' 'gtk3' 'hicolor-icon-theme')
+depends=('python' 'python-gobject' 'python-cairo' 'gtk3' 'glib2' 'hicolor-icon-theme')
 source=("$pkgname-$pkgver.tar.gz::$url/archive/v$pkgver.tar.gz")
 sha256sums=('SKIP')
 
