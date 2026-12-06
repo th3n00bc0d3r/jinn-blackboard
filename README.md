@@ -20,6 +20,20 @@ It is one small Python file (GTK 3 + cairo), with no other dependencies.
 
 ## Install
 
+### Packages (easiest)
+
+Download the package for your distro from the [latest release](https://github.com/th3n00bc0d3r/jinn-blackboard/releases/latest) and install it. The package manager pulls in the dependencies:
+
+| Distro | Command (in the folder you downloaded to) |
+|---|---|
+| Fedora | `sudo dnf install ./jinn-blackboard-1.0.1-1.fc45.noarch.rpm` |
+| Debian / Ubuntu | `sudo apt install ./jinn-blackboard_1.0.1_all.deb` |
+| Arch | `sudo pacman -U jinn-blackboard-1.0.1-1-any.pkg.tar.zst` |
+
+Packaging sources are in [`packaging/rpm`](packaging/rpm), [`debian/`](debian) and [`packaging/arch`](packaging/arch).
+
+### From source
+
 You need Python 3 with PyGObject (GTK 3) and pycairo. Most desktops already have them:
 
 | Distro | Command |

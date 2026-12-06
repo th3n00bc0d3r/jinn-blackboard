@@ -1,0 +1,17 @@
+pkgbase = jinn-blackboard
+	pkgdesc = Infinite chalkboard for touch screens: draw with finger, pen or mouse, pinch to zoom, three-finger pan
+	pkgver = 1.0.1
+	pkgrel = 1
+	url = https://github.com/th3n00bc0d3r/jinn-blackboard
+	arch = any
+	license = MIT
+	depends = python
+	depends = python-gobject
+	depends = python-cairo
+	depends = gtk3
+	depends = glib2
+	depends = hicolor-icon-theme
+	source = jinn-blackboard-1.0.1.tar.gz::https://github.com/th3n00bc0d3r/jinn-blackboard/archive/v1.0.1.tar.gz
+	sha256sums = d831ba2750897fa172d73b3d095926a62410c315598ce08d86b7ea62b7869e94
+
+pkgname = jinn-blackboard

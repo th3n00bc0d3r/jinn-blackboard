@@ -8,7 +8,7 @@ url="https://github.com/th3n00bc0d3r/jinn-blackboard"
 license=('MIT')
 depends=('python' 'python-gobject' 'python-cairo' 'gtk3' 'glib2' 'hicolor-icon-theme')
 source=("$pkgname-$pkgver.tar.gz::$url/archive/v$pkgver.tar.gz")
-sha256sums=('SKIP')
+sha256sums=('d831ba2750897fa172d73b3d095926a62410c315598ce08d86b7ea62b7869e94')
 
 check() {
   cd "$pkgname-$pkgver"
