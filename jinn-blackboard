@@ -1,0 +1,1076 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+"""Jinn Blackboard: turns your screen into an infinite chalkboard you draw on
+with your finger, the pen (pressure + eraser end) or the mouse (right button erases).
+
+The board has no edges. It is stored as 512 px chalk tiles that exist only where you drew,
+over a seamless slate texture; each tile keeps smaller copies for fast zooming out.
+  * Multi-touch OFF (default): one finger draws; two fingers pinch to zoom;
+    three fingers pan the board (with momentum).
+  * Multi-touch ON: every finger draws; three fingers put down together pan.
+  * Mouse wheel zooms around the pointer. Chalk keeps its on-screen size, so zooming out
+    lets you write smaller and fit more.
+Toolbar: chalk colours, 3 sizes, sponge, multi-touch toggle, zoom (100% <-> fit drawing),
+undo, wipe board, save picture of the view, close.
+Keys: Esc close · Ctrl+Z undo · Delete wipe · Ctrl+S save · Ctrl+0 zoom 100% · Ctrl+- fit drawing.
+Saved between sessions in $XDG_DATA_HOME/jinn-blackboard/ (~/.local/share/jinn-blackboard/).
+Running it again while open closes it.
+
+https://github.com/th3n00bc0d3r/jinn-blackboard"""
+import argparse, fcntl, json, math, os, random, re, signal, sys, time
+import gi, cairo
+gi.require_version("Gtk", "3.0")
+gi.require_version("Gdk", "3.0")
+from gi.repository import Gtk, Gdk, GLib
+
+__version__ = "1.0.0"
+
+DATA = os.path.join(os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share"), "jinn-blackboard")
+TILEDIR = os.path.join(DATA, "tiles")
+VIEWSTATE = os.path.join(DATA, "view.json")
+PICTURES = GLib.get_user_special_dir(GLib.UserDirectory.DIRECTORY_PICTURES) or os.path.expanduser("~/Pictures")
+
+GOLD = (0.863, 0.675, 0.322)
+GOLD_HI = (0.949, 0.788, 0.431)
+SLATE = (0.105, 0.158, 0.132)
+CHALKS = [(0.96, 0.95, 0.90), (0.98, 0.88, 0.45), GOLD_HI, (0.97, 0.62, 0.70), (0.58, 0.80, 0.98), (0.64, 0.90, 0.62)]
+SIZES = [4, 8, 16]     # on-screen chalk widths (px)
+SPONGE = 46            # on-screen sponge width (px)
+GHOST = 0.88           # how much the sponge removes (rest stays as a faint smudge)
+HISTORY = 80           # strokes kept for undo; older ones are baked in
+T = 512                # tile size (board px)
+MIPS = 5               # tile copies at 1, 1/2, 1/4, 1/8, 1/16 size
+BGT = 2048             # slate texture repeat (board px)
+ZOOM_MIN = 0.1         # 10 %
+ZOOM_MAX = 3.0         # 300 %
+TAU_GESTURE = 0.055    # view smoothing time constant while fingers move (s)
+TAU_ANIM = 0.11        # ... for the zoom button, keys and mouse wheel
+FLING_DECAY = 0.32     # three-finger pan momentum decay time (s)
+MULTI_PAN_WINDOW = 0.25  # multi-touch ON: three fingers down within this time = pan
+
+def single_instance():
+    """Return a held lock, or None if another board is open (that one is asked to close)."""
+    path = os.path.join(os.environ.get("XDG_RUNTIME_DIR") or "/tmp", f"jinn-blackboard-{os.getuid()}.lock")
+    lock = open(path, "a+")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        try:
+            lock.seek(0); os.kill(int(lock.read().strip()), signal.SIGUSR1)
+        except (ValueError, OSError):
+            pass
+        return None
+    lock.seek(0); lock.truncate(); lock.write(str(os.getpid())); lock.flush()
+    return lock
+
+
+def ease(x): x = min(max(x, 0.0), 1.0); return x * x * (3 - 2 * x)
+
+
+def noise_a8(size, table):
+    """A8 noise texture; table maps random bytes -> alpha."""
+    s = cairo.ImageSurface(cairo.FORMAT_A8, size, size)
+    stride = s.get_stride()
+    s.get_data()[:] = os.urandom(stride * size).translate(table)
+    s.mark_dirty()
+    return s
+
+
+def downscale(src, w, h):
+    s = cairo.ImageSurface(src.get_format(), w, h)
+    cr = cairo.Context(s)
+    cr.scale(w / src.get_width(), h / src.get_height())
+    cr.set_source_surface(src, 0, 0)
+    cr.get_source().set_filter(cairo.FILTER_GOOD)
+    cr.set_operator(cairo.OPERATOR_SOURCE)
+    cr.paint()
+    return s
+
+
+# chalk grain: mostly solid, ~30% pin-holes, so strokes look dry and rough
+GRAIN = bytes((random.randint(0, 70) if i < 80 else random.randint(190, 255)) for i in range(256))
+SPECK = bytes((random.randint(30, 90) if i > 250 else 0) for i in range(256))
+
+
+class Tile:
+    __slots__ = ("surf", "mips", "dirty")
+
+    def __init__(self, surf=None):
+        self.surf = surf or cairo.ImageSurface(cairo.FORMAT_ARGB32, T, T)
+        self.mips = [None] * MIPS
+        self.dirty = True
+
+    def copy(self):
+        t = Tile()
+        cr = cairo.Context(t.surf); cr.set_operator(cairo.OPERATOR_SOURCE)
+        cr.set_source_surface(self.surf, 0, 0); cr.paint()
+        return t
+
+    def mip(self, level):
+        if self.dirty:
+            self.mips[0] = self.surf
+            for i in range(1, MIPS):
+                self.mips[i] = None
+            self.dirty = False
+        if self.mips[level] is None:
+            prev = self.mip(level - 1)
+            self.mips[level] = downscale(prev, max(1, prev.get_width() // 2), max(1, prev.get_height() // 2))
+        return self.mips[level]
+
+
+class Stroke:
+    __slots__ = ("kind", "rgb", "width", "seed", "pts", "rng", "tiles")
+
+    def __init__(self, kind, rgb=None, width=0.0, seed=0):
+        self.kind, self.rgb, self.width, self.seed = kind, rgb, width, seed   # width in board px
+        self.pts = []          # (x, y, pressure) in board coordinates
+        self.rng = random.Random(seed)
+        self.tiles = set()     # tiles this stroke touched (for undo)
+
+
+class Board(Gtk.Window):
+    def __init__(self):
+        super().__init__(title="Jinn Blackboard")
+        self.set_decorated(False)
+        self.set_keep_above(True)
+        self.set_app_paintable(True)
+        self.set_skip_taskbar_hint(True)
+        scr = self.get_screen()
+        disp = Gdk.Display.get_default()
+        mon = disp.get_primary_monitor() or disp.get_monitor(0)
+        g = mon.get_geometry()
+        self.W, self.H = g.width, g.height
+        self.move(g.x, g.y)
+        self.set_default_size(self.W, self.H)
+        self.fullscreen()
+        self.composited = scr.is_composited()
+
+        self.add_events(Gdk.EventMask.BUTTON_PRESS_MASK | Gdk.EventMask.BUTTON_RELEASE_MASK |
+                        Gdk.EventMask.POINTER_MOTION_MASK | Gdk.EventMask.TOUCH_MASK |
+                        Gdk.EventMask.KEY_PRESS_MASK | Gdk.EventMask.SCROLL_MASK |
+                        Gdk.EventMask.SMOOTH_SCROLL_MASK)
+        self.connect("draw", self.on_draw)
+        self.connect("touch-event", self.on_touch)
+        self.connect("button-press-event", self.on_press)
+        self.connect("motion-notify-event", self.on_motion)
+        self.connect("button-release-event", self.on_release)
+        self.connect("scroll-event", self.on_scroll)
+        self.connect("key-press-event", self.on_key)
+        self.connect("realize", self.on_realize)
+        self.connect("delete-event", lambda *a: (self.close_board(), True)[1])
+
+        self.grain = cairo.SurfacePattern(noise_a8(256, GRAIN)); self.grain.set_extend(cairo.EXTEND_REPEAT)
+        self.bg_mips = self.make_slate()
+        self.tiles = {}          # (tx, ty) -> Tile: what you see
+        self.base = {}           # (tx, ty) -> Tile | None: tile before any undoable stroke touched it
+        self.on_disk = set()     # tiles saved earlier, loaded when first needed
+        self.modified = set()    # tiles to write on close
+        self.history = []        # Stroke list (kind "chalk" | "sponge" | "wipe")
+        self.active = {}         # input id -> Stroke being drawn (None = swallowed contact)
+        self.touches = {}        # touch id -> [x, y, role, t_down]  role: draw | pinch | pan | idle
+        self.pinch = None
+        self.pan = None
+        self.fling = None
+        self.multitouch = False  # default: one finger draws, two fingers zoom
+        self.color = 0
+        self.size = 1
+        self.tool = "chalk"
+        self.wipe = None         # (t0, progress) while the wipe animation runs
+        self.toast = None
+        self.closing = None
+        self.t_open = time.monotonic()
+        self.opened = False
+        self.z, self.ox, self.oy = 1.0, 0.0, 0.0
+        self.load_state()
+        self.tz, self.tox, self.toy = self.z, self.ox, self.oy
+        self.tau = TAU_ANIM
+        self.layout_toolbar()
+        if self.composited:
+            Gtk.Widget.set_opacity(self, 0.0)
+        self.last_frame = time.monotonic()
+        self.add_tick_callback(lambda w, clock: self.tick())
+        signal.signal(signal.SIGUSR1, lambda *a: GLib.idle_add(self.close_board))
+        signal.signal(signal.SIGTERM, lambda *a: GLib.idle_add(self.close_board))
+
+    # ------------------------------------------------------------ slate
+    def make_slate(self):
+        """Seamless slate texture (BGT x BGT) + smaller copies for zooming out."""
+        W = H = BGT
+        s = cairo.ImageSurface(cairo.FORMAT_RGB24, W, H)
+        cr = cairo.Context(s)
+        cr.set_source_rgb(*SLATE); cr.paint()
+        rnd = random.Random(42)
+        for _ in range(36):                        # old smudges; drawn wrapped so edges match
+            x, y = rnd.uniform(0, W), rnd.uniform(0, H)
+            rx, ry = rnd.uniform(90, 300), rnd.uniform(30, 100)
+            rot, a = rnd.uniform(-0.4, 0.4), rnd.uniform(0.012, 0.03)
+            for dx in (-W, 0, W):
+                for dy in (-H, 0, H):
+                    cr.save(); cr.translate(x + dx, y + dy); cr.rotate(rot); cr.scale(rx, ry)
+                    rg = cairo.RadialGradient(0, 0, 0, 0, 0, 1)
+                    rg.add_color_stop_rgba(0, 0.9, 0.95, 0.9, a); rg.add_color_stop_rgba(1, 0.9, 0.95, 0.9, 0)
+                    cr.set_source(rg); cr.arc(0, 0, 1, 0, 2 * math.pi); cr.fill(); cr.restore()
+        speck = cairo.SurfacePattern(noise_a8(256, SPECK)); speck.set_extend(cairo.EXTEND_REPEAT)
+        cr.set_source_rgba(0.85, 0.9, 0.85, 0.35); cr.mask(speck)       # 256 divides BGT: seamless
+        mips = [s]
+        for lvl in range(1, MIPS):
+            p = downscale(s, BGT >> lvl, BGT >> lvl)
+            # from far away the repeat of the smudges would show as a grid: flatten them out
+            cr = cairo.Context(p); cr.set_source_rgba(*SLATE, (0.0, 0.5, 0.75, 0.9, 1.0)[lvl]); cr.paint()
+            mips.append(p)
+        return mips
+
+    # ------------------------------------------------------------ tiles
+    @staticmethod
+    def tpath(key):
+        return os.path.join(TILEDIR, f"{key[0]}_{key[1]}.png")
+
+    def get_tile(self, key, create=False):
+        t = self.tiles.get(key)
+        if t is None and key in self.on_disk:
+            self.on_disk.discard(key)
+            try:
+                img = cairo.ImageSurface.create_from_png(self.tpath(key))
+                t = Tile(); cr = cairo.Context(t.surf); cr.set_operator(cairo.OPERATOR_SOURCE)
+                cr.set_source_surface(img, 0, 0); cr.paint()
+                self.tiles[key] = t
+            except Exception:
+                t = None
+        if t is None and create:
+            t = self.tiles[key] = Tile()
+        return t
+
+    def keys_in(self, x0, y0, x1, y1):
+        for ty in range(math.floor(y0 / T), math.floor(y1 / T) + 1):
+            for tx in range(math.floor(x0 / T), math.floor(x1 / T) + 1):
+                yield (tx, ty)
+
+    def all_keys(self):
+        return set(self.tiles) | self.on_disk
+
+    def content_bounds(self):
+        ks = self.all_keys()
+        if not ks:
+            return None
+        xs = [k[0] for k in ks]; ys = [k[1] for k in ks]
+        return min(xs) * T, min(ys) * T, (max(xs) + 1) * T, (max(ys) + 1) * T
+
+    def cow(self, key):
+        """Before an undoable stroke changes a tile the first time, keep its old content."""
+        if key not in self.base:
+            t = self.get_tile(key)
+            self.base[key] = t.copy() if t is not None else None
+
+    # ------------------------------------------------------------ state
+    def load_state(self):
+        if os.path.isdir(TILEDIR):
+            for f in os.listdir(TILEDIR):
+                m = re.fullmatch(r"(-?\d+)_(-?\d+)\.png", f)
+                if m:
+                    self.on_disk.add((int(m.group(1)), int(m.group(2))))
+        try:
+            with open(VIEWSTATE) as f:
+                v = json.load(f)
+            self.z, self.ox, self.oy = float(v["z"]), float(v["ox"]), float(v["oy"])
+        except Exception:
+            pass
+        self.z = min(ZOOM_MAX, max(ZOOM_MIN, self.z))
+
+    def save_state(self):
+        try:
+            os.makedirs(TILEDIR, exist_ok=True)
+            for key in self.modified:
+                t = self.tiles.get(key)
+                if t is None:
+                    continue
+                if not any(t.surf.get_data()[3::4]):          # fully clean: no file needed
+                    try: os.remove(self.tpath(key))
+                    except FileNotFoundError: pass
+                    continue
+                t.surf.write_to_png(self.tpath(key) + ".tmp"); os.replace(self.tpath(key) + ".tmp", self.tpath(key))
+            os.makedirs(DATA, exist_ok=True)
+            with open(VIEWSTATE, "w") as f:
+                json.dump({"z": self.z, "ox": self.ox, "oy": self.oy}, f)
+        except Exception as e:
+            print("save failed:", e, file=sys.stderr)
+
+    # ------------------------------------------------------------ view
+    def to_board(self, x, y):
+        return x / self.z + self.ox, y / self.z + self.oy
+
+    def to_board_t(self, x, y):
+        return x / self.tz + self.tox, y / self.tz + self.toy
+
+    @staticmethod
+    def clamp(z, ox, oy):
+        return min(ZOOM_MAX, max(ZOOM_MIN, z)), ox, oy
+
+    def set_target(self, z, ox, oy, tau):
+        self.tz, self.tox, self.toy = self.clamp(z, ox, oy)
+        self.tau = tau
+
+    def stop_view(self):
+        self.fling = None
+        self.tz, self.tox, self.toy = self.z, self.ox, self.oy
+
+    def zoom_at(self, sx, sy, z):
+        bx, by = self.to_board_t(sx, sy)
+        z = min(ZOOM_MAX, max(ZOOM_MIN, z))
+        self.fling = None
+        self.set_target(z, bx - sx / z, by - sy / z, TAU_ANIM)
+        self.show_zoom(z)
+
+    def animate_view(self, z, cx_board=None, cy_board=None):
+        if cx_board is None:
+            cx_board, cy_board = self.to_board_t(self.W / 2, self.H / 2)
+        z = min(ZOOM_MAX, max(ZOOM_MIN, z))
+        self.fling = None
+        self.set_target(z, cx_board - self.W / 2 / z, cy_board - self.H / 2 / z, TAU_ANIM * 1.6)
+        self.show_zoom(z)
+
+    def fit_drawing(self):
+        b = self.content_bounds()
+        if b is None:
+            self.animate_view(1.0); return
+        x0, y0, x1, y1 = b
+        z = min(self.W * 0.9 / (x1 - x0), (self.H - 140) * 0.9 / (y1 - y0), 1.0)
+        self.animate_view(z, (x0 + x1) / 2, (y0 + y1) / 2 + 50 / max(z, ZOOM_MIN))
+
+    def step_view(self, dt):
+        """Move the shown view toward the target. Returns True while it is moving."""
+        if self.fling:
+            vx, vy = self.fling
+            self.tox += vx * dt; self.toy += vy * dt
+            k = math.exp(-dt / FLING_DECAY)
+            vx, vy = vx * k, vy * k
+            self.fling = (vx, vy) if math.hypot(vx, vy) * self.z > 15 else None
+        a = 1 - math.exp(-dt / self.tau)
+        z = math.exp(math.log(self.z) + (math.log(self.tz) - math.log(self.z)) * a)
+        cx0, cy0 = self.ox + self.W / 2 / self.z, self.oy + self.H / 2 / self.z
+        cx1, cy1 = self.tox + self.W / 2 / self.tz, self.toy + self.H / 2 / self.tz
+        cx, cy = cx0 + (cx1 - cx0) * a, cy0 + (cy1 - cy0) * a
+        nz, nox, noy = z, cx - self.W / 2 / z, cy - self.H / 2 / z
+        if abs(math.log(nz / self.tz)) < 1e-4 and abs(nox - self.tox) * nz < 0.3 and abs(noy - self.toy) * nz < 0.3:
+            nz, nox, noy = self.tz, self.tox, self.toy
+        moved = (nz, nox, noy) != (self.z, self.ox, self.oy)
+        self.z, self.ox, self.oy = nz, nox, noy
+        return moved
+
+    def show_zoom(self, z=None):
+        z = self.tz if z is None else z
+        self.show_toast(f"{round(z * 100)} %")
+
+    def screen_rect(self, rect):
+        x, y, w, h = rect
+        return (int((x - self.ox) * self.z) - 2, int((y - self.oy) * self.z) - 2,
+                int(w * self.z) + 4, int(h * self.z) + 4)
+
+    # ------------------------------------------------------------ rendering strokes
+    def seg_path(self, cr, x0, y0, x1, y1, w):
+        dx, dy = x1 - x0, y1 - y0
+        L = math.hypot(dx, dy)
+        cr.new_path()
+        if L > 0.3:
+            nx, ny = -dy / L * w / 2, dx / L * w / 2
+            # p0-n -> p1-n -> p1+n -> p0+n winds the same way as cairo's arc(), so with the
+            # WINDING fill rule the quad and the round cap add up instead of cancelling.
+            cr.move_to(x0 - nx, y0 - ny); cr.line_to(x1 - nx, y1 - ny)
+            cr.line_to(x1 + nx, y1 + ny); cr.line_to(x0 + nx, y0 + ny); cr.close_path()
+        cr.new_sub_path(); cr.arc(x1, y1, w / 2, 0, 2 * math.pi)
+
+    def seg_params(self, st, i):
+        """Everything random about segment i, drawn once so every tile gets the same values."""
+        x1, y1, p1 = st.pts[i]
+        x0, y0, _ = st.pts[i - 1] if i > 0 else st.pts[i]
+        if st.kind == "chalk":
+            w = st.width * (0.55 + 0.9 * p1) * (0.88 + 0.24 * st.rng.random())
+            dust = None
+            if st.rng.random() < 0.18:
+                a = st.rng.uniform(0, 2 * math.pi); d = st.rng.uniform(w * 0.6, w * 1.6)
+                dust = (x1 + d * math.cos(a), y1 + d * math.sin(a),
+                        st.rng.uniform(0.6, 1.4) * max(0.4, st.width / 8), st.rng.uniform(0.15, 0.4))
+            m = w * 2.6 + 4
+        else:
+            w, dust, m = st.width, None, st.width + 4
+        return x0, y0, x1, y1, w, dust, m
+
+    def paint_seg(self, cr, st, prm):
+        x0, y0, x1, y1, w, dust, _ = prm
+        cr.set_fill_rule(cairo.FILL_RULE_WINDING)
+        self.seg_path(cr, x0, y0, x1, y1, w)
+        cr.save(); cr.clip()
+        if st.kind == "chalk":
+            cr.set_source_rgba(*st.rgb, 0.93)
+            cr.mask(self.grain)                       # grain is fixed to the board, seamless over tiles
+        else:
+            cr.set_operator(cairo.OPERATOR_DEST_OUT)
+            cr.set_source_rgba(0, 0, 0, 1); cr.paint_with_alpha(GHOST)
+        cr.restore()
+        if dust:
+            cr.set_source_rgba(*st.rgb, dust[3]); cr.arc(dust[0], dust[1], dust[2], 0, 2 * math.pi); cr.fill()
+
+    def render_seg(self, st, i, layer="tiles", only=None):
+        """Draw segment i of st into the tiles it crosses. Returns the board rect it touched."""
+        prm = self.seg_params(st, i)
+        x0, y0, x1, y1, w, dust, m = prm
+        for key in self.keys_in(min(x0, x1) - m, min(y0, y1) - m, max(x0, x1) + m, max(y0, y1) + m):
+            if only is not None and key not in only:
+                continue
+            if layer == "tiles":
+                if only is None:                       # live drawing (not a rebuild)
+                    if st.kind == "sponge" and self.get_tile(key) is None:
+                        continue
+                    self.cow(key)
+                t = self.get_tile(key, create=(st.kind == "chalk"))
+            else:                                      # baking the oldest stroke into base
+                t = self.base.get(key)
+                if t is None:
+                    if st.kind != "chalk":
+                        continue
+                    t = self.base[key] = Tile()
+            if t is None:
+                continue
+            cr = cairo.Context(t.surf)
+            cr.translate(-key[0] * T, -key[1] * T)
+            self.paint_seg(cr, st, prm)
+            t.dirty = True
+            if layer == "tiles":
+                self.modified.add(key)
+            st.tiles.add(key)
+        return (min(x0, x1) - m, min(y0, y1) - m, abs(x1 - x0) + 2 * m, abs(y1 - y0) + 2 * m)
+
+    def apply_wipe(self, st, layer="tiles", only=None):
+        if layer == "tiles" and only is None:          # live wipe: every tile, including saved ones
+            for key in list(self.on_disk):
+                self.get_tile(key)
+            for key in list(self.tiles):
+                self.cow(key)
+            st.tiles = set(self.tiles)
+        target = self.tiles if layer == "tiles" else self.base
+        for key, t in list(target.items()):
+            if t is None or (only is not None and key not in only):
+                continue
+            cr = cairo.Context(t.surf); cr.set_operator(cairo.OPERATOR_DEST_OUT)
+            cr.set_source_rgba(0, 0, 0, 0.94); cr.paint()
+            t.dirty = True
+            if layer == "tiles":
+                self.modified.add(key)
+
+    def render_full(self, st, layer="tiles", only=None):
+        st.rng = random.Random(st.seed)
+        if st.kind == "wipe":
+            self.apply_wipe(st, layer, only); return
+        for i in range(len(st.pts)):
+            self.render_seg(st, i, layer, only)
+
+    def rebuild(self, keys):
+        """Redraw just these tiles: original content + every stroke still in history."""
+        keys = set(keys)
+        for key in keys:
+            b = self.base.get(key)
+            if b is None:
+                self.tiles.pop(key, None)
+                if key in self.base:
+                    self.tiles[key] = Tile()
+            else:
+                self.tiles[key] = b.copy()
+            self.modified.add(key)
+        for st in self.history:
+            self.render_full(st, "tiles", keys)
+        for st in self.active.values():
+            if st is not None:
+                self.render_full(st, "tiles", keys)
+        self.queue_draw()
+
+    def commit(self, st):
+        self.history.append(st)
+        while len(self.history) > HISTORY:          # bake the oldest into the base layer
+            self.render_full(self.history.pop(0), "base")
+
+    # ------------------------------------------------------------ toolbar
+    def layout_toolbar(self):
+        B = 58
+        items = [("color", i) for i in range(len(CHALKS))] + [("sep", 0)] + \
+                [("size", i) for i in range(len(SIZES))] + [("sponge", 0), ("sep", 0),
+                 ("multi", 0), ("zoom", 0), ("sep", 0),
+                 ("undo", 0), ("wipe", 0), ("save", 0), ("sep", 0), ("close", 0)]
+        widths = [16 if k == "sep" else (74 if k == "zoom" else B) for k, _ in items]
+        tw = sum(widths) + 24
+        self.tb = (self.W / 2 - tw / 2, self.H - B - 46, tw, B + 20)
+        x = self.tb[0] + 12
+        self.buttons = []
+        for (k, v), w in zip(items, widths):
+            if k != "sep":
+                self.buttons.append((k, v, x, self.tb[1] + 10, w, B))
+            x += w
+
+    def tb_hit(self, x, y):
+        tx, ty, tw, th = self.tb
+        if not (tx <= x <= tx + tw and ty <= y <= ty + th):
+            return None
+        for b in self.buttons:
+            k, v, bx, by, bw, bh = b
+            if bx <= x <= bx + bw and by <= y <= by + bh:
+                return b
+        return ("bar", 0, 0, 0, 0, 0)
+
+    def tb_press(self, b):
+        k, v = b[0], b[1]
+        if k == "color":
+            self.color, self.tool = v, "chalk"
+        elif k == "size":
+            self.size, self.tool = v, "chalk"
+        elif k == "sponge":
+            self.tool = "sponge" if self.tool != "sponge" else "chalk"
+        elif k == "multi":
+            self.multitouch = not self.multitouch
+            self.show_toast("Multi-touch drawing ON: every finger draws" if self.multitouch
+                            else "Multi-touch OFF: one finger draws, pinch with two to zoom")
+        elif k == "zoom":
+            if abs(self.tz - 1.0) > 0.01:
+                self.animate_view(1.0)
+            else:
+                self.fit_drawing()
+        elif k == "undo":
+            self.undo()
+        elif k == "wipe":
+            self.start_wipe()
+        elif k == "save":
+            self.save_picture()
+        elif k == "close":
+            self.close_board()
+        self.queue_draw_area(*[int(c) for c in self.tb])
+
+    def rounded(self, cr, x, y, w, h, r):
+        cr.new_path()
+        cr.arc(x + w - r, y + r, r, -math.pi / 2, 0); cr.arc(x + w - r, y + h - r, r, 0, math.pi / 2)
+        cr.arc(x + r, y + h - r, r, math.pi / 2, math.pi); cr.arc(x + r, y + r, r, math.pi, 1.5 * math.pi)
+        cr.close_path()
+
+    def draw_toolbar(self, cr):
+        tx, ty, tw, th = self.tb
+        self.rounded(cr, tx, ty, tw, th, 18)
+        cr.set_source_rgba(0.02, 0.015, 0.01, 0.82); cr.fill_preserve()
+        cr.set_source_rgba(*GOLD, 0.9); cr.set_line_width(1.5); cr.stroke()
+        for k, v, bx, by, bw, bh in self.buttons:
+            cx, cy = bx + bw / 2, by + bh / 2
+            cr.new_path()                          # text leaves a current point behind
+            sel = (k == "color" and v == self.color and self.tool == "chalk") or \
+                  (k == "size" and v == self.size and self.tool == "chalk") or \
+                  (k == "sponge" and self.tool == "sponge") or (k == "multi" and self.multitouch)
+            if sel:
+                cr.set_source_rgba(*GOLD, 0.22); cr.arc(cx, cy, bh / 2 - 3, 0, 2 * math.pi); cr.fill()
+                cr.set_source_rgba(*GOLD_HI, 1); cr.set_line_width(2); cr.arc(cx, cy, bh / 2 - 3, 0, 2 * math.pi); cr.stroke()
+            cr.set_line_width(2.5); cr.set_line_cap(cairo.LINE_CAP_ROUND); cr.set_line_join(cairo.LINE_JOIN_ROUND)
+            if k == "color":
+                cr.arc(cx, cy, 13, 0, 2 * math.pi); cr.set_source_rgb(*CHALKS[v]); cr.fill_preserve()
+                cr.set_source_rgba(0, 0, 0, 0.35); cr.set_line_width(1); cr.stroke()
+            elif k == "size":
+                cr.set_source_rgb(*CHALKS[self.color]); cr.arc(cx, cy, [3, 5.5, 9.5][v], 0, 2 * math.pi); cr.fill()
+            elif k == "sponge":
+                cr.save(); cr.translate(cx, cy); cr.rotate(-0.25)
+                cr.rectangle(-15, -9, 30, 18); cr.set_source_rgb(0.55, 0.42, 0.25); cr.fill()
+                cr.rectangle(-15, 3, 30, 6); cr.set_source_rgb(0.25, 0.25, 0.27); cr.fill()
+                cr.restore()
+            elif k == "multi":
+                col = GOLD_HI if self.multitouch else (0.62, 0.55, 0.42)
+                cr.set_source_rgb(*col)
+                for i, dx in enumerate((-10, 0, 10)):
+                    cr.arc(cx + dx, cy - 9 + (4 if i != 1 else 0), 4, 0, 2 * math.pi); cr.fill()
+                    cr.set_line_width(2)
+                    cr.move_to(cx + dx, cy - 1 + (4 if i != 1 else 0)); cr.line_to(cx + dx - 3, cy + 13); cr.stroke()
+                if not self.multitouch:
+                    cr.set_source_rgb(0.85, 0.30, 0.20); cr.set_line_width(2.5)
+                    cr.move_to(cx - 16, cy + 14); cr.line_to(cx + 16, cy - 16); cr.stroke()
+            elif k == "zoom":
+                self.rounded(cr, bx + 4, by + 12, bw - 8, bh - 24, 8)
+                cr.set_source_rgba(*GOLD, 0.8); cr.set_line_width(1.5); cr.stroke()
+                txt = f"{round(self.z * 100)}%"
+                cr.select_font_face("Sans", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD); cr.set_font_size(15)
+                e = cr.text_extents(txt)
+                cr.set_source_rgb(*GOLD_HI); cr.move_to(cx - e.width / 2 - e.x_bearing, cy - e.height / 2 - e.y_bearing)
+                cr.show_text(txt)
+            else:
+                cr.set_source_rgb(*GOLD_HI)
+                if k == "undo":
+                    cr.arc_negative(cx + 2, cy + 2, 11, -0.2, math.pi * 1.05); cr.stroke()
+                    cr.move_to(cx - 15, cy - 5); cr.line_to(cx - 9, cy + 4); cr.line_to(cx - 2, cy - 3); cr.stroke()
+                elif k == "wipe":
+                    for i in range(3):
+                        cr.move_to(cx - 14, cy - 9 + i * 9); cr.curve_to(cx - 4, cy - 14 + i * 9, cx + 4, cy - 4 + i * 9, cx + 14, cy - 9 + i * 9)
+                    cr.stroke()
+                elif k == "save":
+                    cr.move_to(cx, cy - 13); cr.line_to(cx, cy + 4); cr.stroke()
+                    cr.move_to(cx - 7, cy - 3); cr.line_to(cx, cy + 4); cr.line_to(cx + 7, cy - 3); cr.stroke()
+                    cr.move_to(cx - 13, cy + 5); cr.line_to(cx - 13, cy + 12); cr.line_to(cx + 13, cy + 12); cr.line_to(cx + 13, cy + 5); cr.stroke()
+                elif k == "close":
+                    cr.move_to(cx - 10, cy - 10); cr.line_to(cx + 10, cy + 10)
+                    cr.move_to(cx + 10, cy - 10); cr.line_to(cx - 10, cy + 10); cr.stroke()
+
+    # ------------------------------------------------------------ strokes (screen coords in)
+    def s_begin(self, key, x, y, p=0.5, erase=False):
+        if self.wipe:
+            self.active[key] = None; return
+        self.stop_view()
+        bx, by = self.to_board(x, y)
+        if erase or self.tool == "sponge":
+            st = Stroke("sponge", width=SPONGE / self.z, seed=random.getrandbits(32))
+        else:
+            st = Stroke("chalk", CHALKS[self.color], SIZES[self.size] / self.z, random.getrandbits(32))
+        self.active[key] = st
+        st.pts.append((bx, by, p))
+        self.queue_draw_area(*self.screen_rect(self.render_seg(st, 0)))
+
+    def s_move(self, key, x, y, p=0.5):
+        st = self.active.get(key)
+        if st is None:
+            return
+        bx, by = self.to_board(x, y)
+        lx, ly, _ = st.pts[-1]
+        if math.hypot(bx - lx, by - ly) * self.z < 1.5:
+            return
+        st.pts.append((bx, by, p))
+        self.queue_draw_area(*self.screen_rect(self.render_seg(st, len(st.pts) - 1)))
+
+    def s_end(self, key):
+        st = self.active.pop(key, None)
+        if st is not None:
+            self.commit(st)
+
+    def s_cancel(self, *keys):
+        """Drop strokes in progress (the fingers turned out to be a gesture)."""
+        dropped = [self.active.pop(k, None) for k in keys]
+        touched = set()
+        for st in dropped:
+            if st is not None:
+                touched |= st.tiles
+        if touched:
+            self.rebuild(touched)
+
+    # ------------------------------------------------------------ touch
+    def touch_key(self, ev, new):
+        try:
+            key = ("t", hash(ev.sequence))
+        except TypeError:
+            key = ("t", id(ev))
+        if new or key in self.touches:
+            return key
+        best, bd = None, 160.0
+        for k, tc in self.touches.items():
+            d = math.hypot(ev.x - tc[0], ev.y - tc[1])
+            if d < bd:
+                best, bd = k, d
+        return best
+
+    def on_touch(self, w, ev):
+        t = ev.type
+        key = self.touch_key(ev, t == Gdk.EventType.TOUCH_BEGIN)
+        if key is None:
+            return True
+        x, y = ev.x, ev.y
+        if t == Gdk.EventType.TOUCH_BEGIN:
+            self.touch_begin(key, x, y)
+        elif t == Gdk.EventType.TOUCH_UPDATE:
+            tc = self.touches.get(key)
+            if tc is None:
+                return True
+            tc[0], tc[1] = x, y
+            if tc[2] == "draw":
+                self.s_move(key, x, y)
+            elif tc[2] == "pinch":
+                self.pinch_update()
+            elif tc[2] == "pan":
+                self.pan_update()
+        else:
+            tc = self.touches.pop(key, None)
+            if tc is None:
+                return True
+            if tc[2] == "draw":
+                if t == Gdk.EventType.TOUCH_END:
+                    self.s_move(key, x, y)
+                self.s_end(key)
+            elif tc[2] == "pinch":
+                self.pinch_end()
+            elif tc[2] == "pan":
+                self.pan_end()
+        return True
+
+    def touch_begin(self, key, x, y):
+        now = time.monotonic()
+        hit = self.tb_hit(x, y)
+        if hit:
+            if hit[0] != "bar":
+                self.tb_press(hit)
+            self.touches[key] = [x, y, "idle", now]
+            return
+        if self.pan is not None:
+            self.touches[key] = [x, y, "idle", now]
+            return
+        if self.multitouch:
+            self.touches[key] = [x, y, "draw", now]
+            self.s_begin(key, x, y)
+            recent = [k for k, tc in self.touches.items()
+                      if tc[2] == "draw" and now - tc[3] < MULTI_PAN_WINDOW]
+            if len(recent) >= 3:
+                self.s_cancel(*recent)
+                self.pan_start(recent[-3:])
+            return
+        if self.pinch is not None:
+            keys = list(self.pinch["keys"])
+            self.pinch = None
+            self.touches[key] = [x, y, "pan", now]
+            self.pan_start(keys + [key])
+            return
+        others = [k for k, tc in self.touches.items() if tc[2] in ("draw", "pinch", "pan")]
+        if not others and not any(tc[2] == "idle" for tc in self.touches.values()):
+            self.touches[key] = [x, y, "draw", now]
+            self.s_begin(key, x, y)
+        elif len(others) == 1:
+            other = others[0]
+            if self.touches[other][2] == "draw":
+                self.s_cancel(other)
+            self.touches[other][2] = "pinch"
+            self.touches[key] = [x, y, "pinch", now]
+            self.pinch_start(other, key)
+        else:
+            self.touches[key] = [x, y, "idle", now]
+
+    def pinch_start(self, a, b):
+        ta, tb = self.touches[a], self.touches[b]
+        mx, my = (ta[0] + tb[0]) / 2, (ta[1] + tb[1]) / 2
+        self.fling = None
+        self.pinch = {"keys": (a, b), "d0": max(20.0, math.hypot(ta[0] - tb[0], ta[1] - tb[1])),
+                      "z0": self.tz, "anchor": self.to_board_t(mx, my)}
+
+    def pinch_update(self):
+        p = self.pinch
+        if p is None:
+            return
+        ta, tb = self.touches[p["keys"][0]], self.touches[p["keys"][1]]
+        mx, my = (ta[0] + tb[0]) / 2, (ta[1] + tb[1]) / 2
+        d = max(20.0, math.hypot(ta[0] - tb[0], ta[1] - tb[1]))
+        z = min(ZOOM_MAX, max(ZOOM_MIN, p["z0"] * d / p["d0"]))
+        self.set_target(z, p["anchor"][0] - mx / z, p["anchor"][1] - my / z, TAU_GESTURE)
+        self.show_zoom(z)
+
+    def pinch_end(self):
+        if self.pinch is None:
+            return
+        for k in self.pinch["keys"]:
+            if k in self.touches:
+                self.touches[k][2] = "idle"
+        self.pinch = None
+        self.queue_draw()
+
+    def centroid(self, keys):
+        pts = [self.touches[k] for k in keys if k in self.touches]
+        return sum(p[0] for p in pts) / len(pts), sum(p[1] for p in pts) / len(pts)
+
+    def pan_start(self, keys):
+        for k in keys:
+            self.touches[k][2] = "pan"
+        cx, cy = self.centroid(keys)
+        self.fling = None
+        self.pan = {"keys": tuple(keys), "anchor": self.to_board_t(cx, cy),
+                    "samples": [(time.monotonic(), cx, cy)]}
+        self.show_toast("Panning")
+
+    def pan_update(self):
+        p = self.pan
+        if p is None:
+            return
+        cx, cy = self.centroid(p["keys"])
+        self.set_target(self.tz, p["anchor"][0] - cx / self.tz, p["anchor"][1] - cy / self.tz, TAU_GESTURE)
+        now = time.monotonic()
+        p["samples"].append((now, cx, cy))
+        p["samples"] = [sm for sm in p["samples"] if now - sm[0] < 0.10]
+
+    def pan_end(self):
+        p = self.pan
+        if p is None:
+            return
+        sm = p["samples"]
+        if len(sm) >= 2 and sm[-1][0] - sm[0][0] > 0.015 and time.monotonic() - sm[-1][0] < 0.08:
+            dt = sm[-1][0] - sm[0][0]
+            vx, vy = (sm[-1][1] - sm[0][1]) / dt, (sm[-1][2] - sm[0][2]) / dt
+            if math.hypot(vx, vy) > 120:
+                self.fling = (-vx / self.tz, -vy / self.tz)
+        for k in p["keys"]:
+            if k in self.touches:
+                self.touches[k][2] = "idle"
+        self.pan = None
+        self.queue_draw()
+
+    # ------------------------------------------------------------ mouse / pen
+    @staticmethod
+    def from_touch(ev):
+        dev = ev.get_source_device()
+        return dev is not None and dev.get_source() == Gdk.InputSource.TOUCHSCREEN
+
+    @staticmethod
+    def pen_info(ev):
+        dev = ev.get_source_device()
+        src = dev.get_source() if dev else None
+        p = 0.5
+        if src in (Gdk.InputSource.PEN, Gdk.InputSource.ERASER):
+            r = ev.get_axis(Gdk.AxisUse.PRESSURE)
+            if isinstance(r, tuple):
+                r = r[1] if r[0] else None
+            if isinstance(r, (int, float)):
+                p = max(0.05, min(1.0, r))
+        return p, src == Gdk.InputSource.ERASER
+
+    def on_press(self, w, ev):
+        if ev.type != Gdk.EventType.BUTTON_PRESS or self.from_touch(ev):
+            return True
+        if ev.button in (1, 3):
+            key = ("m", ev.button)
+            hit = self.tb_hit(ev.x, ev.y)
+            if hit:
+                if hit[0] != "bar" and ev.button == 1:
+                    self.tb_press(hit)
+                self.active[key] = None
+                return True
+            p, eraser = self.pen_info(ev)
+            self.s_begin(key, ev.x, ev.y, p, erase=(ev.button == 3 or eraser))
+        return True
+
+    def on_motion(self, w, ev):
+        if self.from_touch(ev):
+            return True
+        p, _ = self.pen_info(ev)
+        for b in (1, 3):
+            if ("m", b) in self.active:
+                self.s_move(("m", b), ev.x, ev.y, p)
+        return True
+
+    def on_release(self, w, ev):
+        if not self.from_touch(ev):
+            p, _ = self.pen_info(ev)
+            self.s_move(("m", ev.button), ev.x, ev.y, p)
+            self.s_end(("m", ev.button))
+        return True
+
+    def on_scroll(self, w, ev):
+        if self.from_touch(ev):
+            return True
+        ok, dx, dy = ev.get_scroll_deltas()
+        if not ok:
+            dy = {Gdk.ScrollDirection.UP: -1, Gdk.ScrollDirection.DOWN: 1}.get(ev.direction, 0)
+        if dy:
+            self.zoom_at(ev.x, ev.y, self.tz * (1.15 ** (-dy)))
+        return True
+
+    def on_key(self, w, ev):
+        ctrl = ev.state & Gdk.ModifierType.CONTROL_MASK
+        k = ev.keyval
+        if k == Gdk.KEY_Escape:
+            self.close_board()
+        elif ctrl and k in (Gdk.KEY_z, Gdk.KEY_Z):
+            self.undo()
+        elif ctrl and k in (Gdk.KEY_s, Gdk.KEY_S):
+            self.save_picture()
+        elif ctrl and k in (Gdk.KEY_0, Gdk.KEY_KP_0):
+            self.animate_view(1.0)
+        elif ctrl and k in (Gdk.KEY_minus, Gdk.KEY_KP_Subtract):
+            self.fit_drawing()
+        elif k == Gdk.KEY_Delete:
+            self.start_wipe()
+        return True
+
+    # ------------------------------------------------------------ actions
+    def undo(self):
+        if self.wipe:
+            return
+        if not self.history:
+            self.show_toast("Nothing to undo"); return
+        st = self.history.pop()
+        self.rebuild(st.tiles)
+
+    def start_wipe(self):
+        if not self.wipe:
+            self.wipe = (time.monotonic(), 0.0)
+
+    def render_view(self, cr, wipe_x=None):
+        # level: tile copy whose scale keeps the on-screen factor in (0.5, 1]
+        L = 0 if self.z > 0.5 else min(MIPS - 1, max(0, math.ceil(math.log2(1 / self.z)) - 1))
+        s = 2 ** L
+        # slate: one repeating pattern for the whole screen
+        cr.save()
+        cr.scale(self.z * s, self.z * s); cr.translate(-self.ox / s, -self.oy / s)
+        cr.set_source_surface(self.bg_mips[L], 0, 0)
+        pat = cr.get_source(); pat.set_extend(cairo.EXTEND_REPEAT); pat.set_filter(cairo.FILTER_BILINEAR)
+        cr.paint()
+        cr.restore()
+        # chalk tiles in view, snapped to whole pixels so neighbours meet without seams
+        x0, y0 = self.ox, self.oy
+        x1, y1 = self.ox + self.W / self.z, self.oy + self.H / self.z
+        for key in self.keys_in(x0, y0, x1, y1):
+            t = self.get_tile(key)
+            if t is None:
+                continue
+            sx0 = round((key[0] * T - self.ox) * self.z); sx1 = round(((key[0] + 1) * T - self.ox) * self.z)
+            sy0 = round((key[1] * T - self.oy) * self.z); sy1 = round(((key[1] + 1) * T - self.oy) * self.z)
+            if wipe_x is not None:
+                sx0 = max(sx0, int(wipe_x))
+            if sx1 <= sx0 or sy1 <= sy0:
+                continue
+            src = t.mip(L)
+            cr.save()
+            cr.rectangle(sx0, sy0, sx1 - sx0, sy1 - sy0); cr.clip()
+            fx0 = round((key[0] * T - self.ox) * self.z)
+            cr.translate(fx0, sy0)
+            cr.scale((round(((key[0] + 1) * T - self.ox) * self.z) - fx0) / src.get_width(), (sy1 - sy0) / src.get_height())
+            cr.set_source_surface(src, 0, 0)
+            pat = cr.get_source(); pat.set_filter(cairo.FILTER_BILINEAR); pat.set_extend(cairo.EXTEND_PAD)
+            cr.paint()
+            cr.restore()
+
+    def save_picture(self):
+        os.makedirs(PICTURES, exist_ok=True)
+        path = os.path.join(PICTURES, time.strftime("Blackboard-%Y%m%d-%H%M%S.png"))
+        out = cairo.ImageSurface(cairo.FORMAT_RGB24, self.W, self.H)
+        self.render_view(cairo.Context(out))
+        out.write_to_png(path)
+        self.show_toast("Saved to " + path.replace(os.path.expanduser("~"), "~"))
+
+    def show_toast(self, text):
+        self.toast = (text, time.monotonic())
+        self.queue_draw()
+
+    def close_board(self):
+        if self.closing:
+            return False
+        for k in list(self.active):
+            self.s_end(k)
+        self.closing = time.monotonic()
+        if not self.composited:
+            self.hide(); self.save_state(); Gtk.main_quit()
+        return False
+
+    # ------------------------------------------------------------ animation + drawing
+    def tick(self):
+        now = time.monotonic()
+        dt = min(0.05, max(0.0, now - self.last_frame)); self.last_frame = now
+        if self.closing:
+            a = 1 - ease((now - self.closing) / 0.25)
+            if self.composited:
+                Gtk.Widget.set_opacity(self, a)
+            if a <= 0:
+                self.hide()
+                while Gtk.events_pending():
+                    Gtk.main_iteration()
+                self.save_state()
+                Gtk.main_quit(); return False
+            return True
+        if self.composited and not self.opened:
+            a = ease((now - self.t_open) / 0.30)
+            Gtk.Widget.set_opacity(self, a)
+            self.opened = a >= 1
+        if self.step_view(dt):
+            self.queue_draw()
+        if self.wipe:
+            t0, _ = self.wipe
+            f = ease((now - t0) / 0.7)
+            self.wipe = (t0, f)
+            self.queue_draw()
+            if f >= 1:
+                self.wipe = None
+                st = Stroke("wipe")
+                self.apply_wipe(st)
+                self.commit(st)
+        if self.toast and now - self.toast[1] > 2.2:
+            self.toast = None; self.queue_draw()
+        elif self.toast:
+            self.queue_draw()
+        return True
+
+    def on_realize(self, w):
+        win = self.get_window()
+        win.set_cursor(Gdk.Cursor.new_from_name(win.get_display(), "crosshair"))
+
+    def draw_frame(self, cr):
+        """Dark edge + gold hairline round the screen (the board itself has no edge)."""
+        cr.set_line_width(14); cr.set_source_rgba(0.03, 0.025, 0.02, 0.9)
+        cr.rectangle(7, 7, self.W - 14, self.H - 14); cr.stroke()
+        lg = cairo.LinearGradient(0, 0, 0, self.H)
+        lg.add_color_stop_rgb(0, *GOLD_HI); lg.add_color_stop_rgb(0.5, *GOLD); lg.add_color_stop_rgb(1, 0.51, 0.22, 0.05)
+        cr.set_source(lg); cr.set_line_width(2.5)
+        cr.rectangle(15.5, 15.5, self.W - 31, self.H - 31); cr.stroke()
+
+    def draw_minimap(self, cr):
+        b = self.content_bounds()
+        vx0, vy0 = self.ox, self.oy
+        vx1, vy1 = self.ox + self.W / self.z, self.oy + self.H / self.z
+        if b is None:
+            return
+        x0, y0 = min(b[0], vx0), min(b[1], vy0)
+        x1, y1 = max(b[2], vx1), max(b[3], vy1)
+        if b[0] >= vx0 and b[1] >= vy0 and b[2] <= vx1 and b[3] <= vy1:
+            return                                     # all of the drawing is on screen
+        mw, mh = 170, 170 * self.H / self.W
+        s = min(mw / (x1 - x0), mh / (y1 - y0))
+        mx, my = self.W - mw - 34, 34
+        ox, oy = mx + (mw - (x1 - x0) * s) / 2, my + (mh - (y1 - y0) * s) / 2
+        self.rounded(cr, mx - 6, my - 6, mw + 12, mh + 12, 8)
+        cr.set_source_rgba(0, 0, 0, 0.5); cr.fill_preserve()
+        cr.set_source_rgba(*GOLD, 0.6); cr.set_line_width(1); cr.stroke()
+        cr.set_source_rgba(0.9, 0.9, 0.85, 0.45)
+        for k in self.all_keys():
+            cr.rectangle(ox + (k[0] * T - x0) * s, oy + (k[1] * T - y0) * s, max(1.0, T * s), max(1.0, T * s))
+        cr.fill()
+        cr.rectangle(ox + (vx0 - x0) * s, oy + (vy0 - y0) * s, (vx1 - vx0) * s, (vy1 - vy0) * s)
+        cr.set_source_rgba(*GOLD_HI, 0.95); cr.set_line_width(1.5); cr.stroke()
+
+    def on_draw(self, w, cr):
+        wipe_x = self.W * self.wipe[1] if self.wipe else None
+        self.render_view(cr, wipe_x)
+        if self.wipe:                               # sponge sweeping across
+            x = wipe_x
+            g = cairo.LinearGradient(x - 60, 0, x + 10, 0)
+            g.add_color_stop_rgba(0, 0.9, 0.95, 0.9, 0); g.add_color_stop_rgba(1, 0.9, 0.95, 0.9, 0.10)
+            cr.rectangle(x - 60, 0, 70, self.H); cr.set_source(g); cr.fill()
+            cr.rectangle(x + 4, 0, 30, self.H); cr.set_source_rgba(0.45, 0.34, 0.20, 0.85); cr.fill()
+            cr.rectangle(x + 4, 0, 30, self.H); cr.set_source_rgba(*GOLD, 0.9); cr.set_line_width(1.5); cr.stroke()
+        self.draw_frame(cr)
+        g = self.pinch or self.pan
+        if g:
+            for k in g["keys"]:
+                tc = self.touches.get(k)
+                if tc:
+                    cr.arc(tc[0], tc[1], 26, 0, 2 * math.pi)
+                    cr.set_source_rgba(*GOLD_HI, 0.18); cr.fill_preserve()
+                    cr.set_source_rgba(*GOLD_HI, 0.7); cr.set_line_width(2); cr.stroke()
+        self.draw_minimap(cr)
+        self.draw_toolbar(cr)
+        if self.toast:
+            text, t0 = self.toast
+            el = time.monotonic() - t0
+            a = max(0.0, min(1, el / 0.15) * min(1, (2.2 - el) / 0.4))
+            cr.select_font_face("Sans", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD); cr.set_font_size(18)
+            ext = cr.text_extents(text)
+            tx, ty = self.W / 2 - ext.width / 2, self.tb[1] - 30
+            cr.set_source_rgba(0, 0, 0, 0.75 * a)
+            cr.rectangle(tx - 16, ty - 26, ext.width + 32, 38); cr.fill()
+            cr.set_source_rgba(*GOLD_HI, a); cr.move_to(tx, ty); cr.show_text(text)
+        return False
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="jinn-blackboard", description="Turn your screen into an infinite chalkboard. Draw with a finger, pen or mouse.",
+                                 formatter_class=argparse.RawDescriptionHelpFormatter,
+                                 epilog="Gestures, tools and keys: see README.md or the top of this file.")
+    ap.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
+    ap.parse_args(argv)
+    lock = single_instance()
+    if lock is None:
+        return 0                  # an open board was asked to close
+    b = Board()
+    b.show_all()
+    b.present()
+    Gtk.main()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

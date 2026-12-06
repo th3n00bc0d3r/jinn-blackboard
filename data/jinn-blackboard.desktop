@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Jinn Blackboard
+GenericName=Chalkboard
+Comment=Turn your screen into an infinite chalkboard (finger, pen or mouse)
+Exec=jinn-blackboard
+Icon=jinn-blackboard
+Terminal=false
+StartupNotify=false
+Categories=Graphics;Education;
+Keywords=draw;chalk;whiteboard;blackboard;touch;sketch;notes;
