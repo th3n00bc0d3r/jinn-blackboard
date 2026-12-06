@@ -20,9 +20,20 @@ It is one small Python file (GTK 3 + cairo), with no other dependencies.
 
 ## Install
 
-### Packages (easiest)
+### Fedora, RHEL, Rocky, AlmaLinux (with updates)
 
-Download the package for your distro from the [latest release](https://github.com/th3n00bc0d3r/jinn-blackboard/releases/latest) and install it. The package manager pulls in the dependencies:
+From the [COPR repository](https://copr.fedorainfracloud.org/coprs/th3n00bc0d3r/jinn-blackboard/) (Fedora 43+, EL 9 and 10 with EPEL; x86_64 and aarch64):
+
+```sh
+sudo dnf copr enable th3n00bc0d3r/jinn-blackboard
+sudo dnf install jinn-blackboard
+```
+
+Updates then come with your normal `sudo dnf upgrade`.
+
+### Packages
+
+For other distros, download the package from the [latest release](https://github.com/th3n00bc0d3r/jinn-blackboard/releases/latest) and install it. The package manager pulls in the dependencies:
 
 | Distro | Command (in the folder you downloaded to) |
 |---|---|
