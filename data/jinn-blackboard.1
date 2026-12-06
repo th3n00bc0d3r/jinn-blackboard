@@ -1,0 +1,43 @@
+.TH JINN-BLACKBOARD 1 "December 2026" "jinn-blackboard 1.0.1" "User Commands"
+.SH NAME
+jinn-blackboard \- infinite chalkboard for touch screens
+.SH SYNOPSIS
+.B jinn-blackboard
+[\fB\-\-help\fR] [\fB\-\-version\fR]
+.SH DESCRIPTION
+.B jinn-blackboard
+turns the screen into an infinite chalkboard. Draw with a finger, a pen
+(pressure sets the thickness; the eraser end erases) or the mouse (the right
+button erases; the wheel zooms). Running it again while a board is open closes
+that board.
+.SH TOUCH
+With multi-touch off (the default), one finger draws, two fingers pinch to
+zoom and three fingers pan the board. With multi-touch on, every finger draws
+and three fingers put down together pan. Switch modes with the fingertips
+button in the toolbar.
+.SH KEYS
+.TP
+.B Esc
+Close (the board is saved).
+.TP
+.B Ctrl+Z
+Undo.
+.TP
+.B Delete
+Wipe the board.
+.TP
+.B Ctrl+S
+Save a picture of the view to the Pictures folder.
+.TP
+.B Ctrl+0
+Zoom to 100 %.
+.TP
+.B Ctrl+\-
+Fit everything you drew.
+.SH FILES
+.TP
+.I $XDG_DATA_HOME/jinn-blackboard/
+(usually \fI~/.local/share/jinn-blackboard/\fR) One PNG per 512 px tile you
+drew on, plus \fIview.json\fR. Delete it to start with a clean board.
+.SH SEE ALSO
+https://github.com/th3n00bc0d3r/jinn-blackboard

@@ -20,7 +20,7 @@ Requires:       hicolor-icon-theme
 Jinn Blackboard turns your screen into an infinite chalkboard. Draw with your
 finger, a pen (with pressure and the eraser end) or the mouse. Pinch to zoom,
 pan with three fingers, and keep writing on a board with no edges. Chalk
-colours, sizes, a sponge, undo and saving a picture are all built in, and the
+colors, sizes, a sponge, undo and saving a picture are all built in, and the
 board is kept between sessions.
 
 %prep
@@ -43,6 +43,7 @@ desktop-file-validate %{buildroot}%{_datadir}/applications/%{name}.desktop
 %{_bindir}/%{name}
 %{_datadir}/applications/%{name}.desktop
 %{_datadir}/icons/hicolor/scalable/apps/%{name}.svg
+%{_mandir}/man1/%{name}.1*
 
 %changelog
 * Sat Dec 05 2026 th3n00bc0d3r <46890402+th3n00bc0d3r@users.noreply.github.com> - 1.0.1-1
