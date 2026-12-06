@@ -31,9 +31,23 @@ sudo dnf install jinn-blackboard
 
 Updates then come with your normal `sudo dnf upgrade`.
 
+### Debian, Ubuntu, Mint, Pop!_OS (with updates)
+
+From the project's own apt repository:
+
+```sh
+sudo wget -qO /usr/share/keyrings/jinn-blackboard.gpg https://th3n00bc0d3r.github.io/jinn-blackboard/apt/jinn-blackboard.gpg
+echo "deb [signed-by=/usr/share/keyrings/jinn-blackboard.gpg] https://th3n00bc0d3r.github.io/jinn-blackboard/apt stable main" | sudo tee /etc/apt/sources.list.d/jinn-blackboard.list
+sudo apt update && sudo apt install jinn-blackboard
+```
+
+Updates then come with your normal `sudo apt upgrade`. The signing key's fingerprint is
+`D6F6 7D2D 15E3 1731 D7BC  97FC 6BCB 5891 D7FA F4A0`. The repository is built with
+[`packaging/apt/build-repo.sh`](packaging/apt/build-repo.sh).
+
 ### Packages
 
-For other distros, download the package from the [latest release](https://github.com/th3n00bc0d3r/jinn-blackboard/releases/latest) and install it. The package manager pulls in the dependencies:
+For other distros, or to install without adding a repository, download the package from the [latest release](https://github.com/th3n00bc0d3r/jinn-blackboard/releases/latest) and install it. The package manager pulls in the dependencies:
 
 | Distro | Command (in the folder you downloaded to) |
 |---|---|
