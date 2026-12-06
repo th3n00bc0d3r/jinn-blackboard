@@ -7,5 +7,5 @@ Exec=jinn-blackboard
 Icon=jinn-blackboard
 Terminal=false
 StartupNotify=false
-Categories=Graphics;Education;
+Categories=Graphics;2DGraphics;
 Keywords=draw;chalk;whiteboard;blackboard;touch;sketch;notes;
