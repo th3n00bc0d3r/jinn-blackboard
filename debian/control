@@ -1,0 +1,26 @@
+Source: jinn-blackboard
+Section: graphics
+Priority: optional
+Maintainer: th3n00bc0d3r <46890402+th3n00bc0d3r@users.noreply.github.com>
+Build-Depends: debhelper-compat (= 13)
+Standards-Version: 4.7.0
+Homepage: https://github.com/th3n00bc0d3r/jinn-blackboard
+Vcs-Browser: https://github.com/th3n00bc0d3r/jinn-blackboard
+Vcs-Git: https://github.com/th3n00bc0d3r/jinn-blackboard.git
+Rules-Requires-Root: no
+
+Package: jinn-blackboard
+Architecture: all
+Depends: ${misc:Depends},
+         python3,
+         python3-gi,
+         python3-gi-cairo,
+         python3-cairo,
+         gir1.2-gtk-3.0
+Description: infinite chalkboard for touch screens
+ Jinn Blackboard turns your screen into an infinite chalkboard. Draw with
+ your finger, a pen (with pressure and the eraser end) or the mouse. Pinch
+ to zoom, pan with three fingers, and keep writing on a board with no edges.
+ .
+ Chalk colours, sizes, a sponge, undo and saving a picture are built in, and
+ the board is kept between sessions.

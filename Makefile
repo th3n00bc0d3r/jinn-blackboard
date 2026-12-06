@@ -8,14 +8,19 @@ BINDIR   = $(DESTDIR)$(PREFIX)/bin
 APPDIR   = $(DESTDIR)$(PREFIX)/share/applications
 ICONDIR  = $(DESTDIR)$(PREFIX)/share/icons/hicolor/scalable/apps
 
-.PHONY: install uninstall check
+.PHONY: all install uninstall check
+
+all:
+	@echo "Nothing to build. Run: make install   (or: make install PREFIX=/usr/local)"
 
 install:
 	install -Dm755 jinn-blackboard              $(BINDIR)/jinn-blackboard
 	install -Dm644 data/jinn-blackboard.desktop $(APPDIR)/jinn-blackboard.desktop
 	install -Dm644 data/jinn-blackboard.svg     $(ICONDIR)/jinn-blackboard.svg
-	-gtk-update-icon-cache -q $(DESTDIR)$(PREFIX)/share/icons/hicolor 2>/dev/null
+ifeq ($(DESTDIR),)
+	-gtk-update-icon-cache -q $(PREFIX)/share/icons/hicolor 2>/dev/null
 	-update-desktop-database -q $(APPDIR) 2>/dev/null
+endif
 	@echo "Installed. Start it from your app menu or run: jinn-blackboard"
 
 uninstall:

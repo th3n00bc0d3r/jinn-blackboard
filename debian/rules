@@ -1,0 +1,13 @@
+#!/usr/bin/make -f
+%:
+	dh $@
+
+override_dh_auto_build:
+	# nothing to build: a single Python script
+
+override_dh_auto_test:
+	python3 -c "import ast; ast.parse(open('jinn-blackboard').read())"
+
+override_dh_auto_install:
+	$(MAKE) install DESTDIR=$(CURDIR)/debian/jinn-blackboard PREFIX=/usr
+	sed -i '1s|^#!/usr/bin/env python3$$|#!/usr/bin/python3|' debian/jinn-blackboard/usr/bin/jinn-blackboard

@@ -23,7 +23,7 @@ gi.require_version("Gtk", "3.0")
 gi.require_version("Gdk", "3.0")
 from gi.repository import Gtk, Gdk, GLib
 
-__version__ = "1.0.0"
+__version__ = "1.0.1"
 
 DATA = os.path.join(os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share"), "jinn-blackboard")
 TILEDIR = os.path.join(DATA, "tiles")

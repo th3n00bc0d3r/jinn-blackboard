@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.1 — 2026-12-05
+- Packaging: Fedora/RPM spec, Debian/Ubuntu `debian/`, Arch `PKGBUILD`.
+- Makefile: `make` alone no longer installs; icon/desktop caches are only refreshed for direct installs (not when packaging with DESTDIR).
+
 ## 1.0.0 — 2026-12-05
 First public release.
 - Infinite chalkboard (tiled storage, seamless slate texture), zoom 10 %–300 %.
